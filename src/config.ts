@@ -12,8 +12,11 @@ export const ESPERA_HOOK_POR_DEFECTO_MS = 2000;
 /** Umbrales de la vista de revisión: propuestas a revisar por la persona. */
 export const DIAS_SIN_USO_POR_DEFECTO = 90;
 export const DIAS_SIN_VERIFICAR_POR_DEFECTO = 180;
-/** Espera corta de cada enlace remoto: un enlace caído no demora la búsqueda local más que esto. */
-export const ESPERA_REMOTA_POR_DEFECTO_MS = 2000;
+/**
+ * Espera de cada enlace remoto: un enlace caído no demora la búsqueda local más que esto. Una lectura por un relé en
+ * otro continente tarda de 2 a 4 s (abrir TLS y WebSocket, más dos idas y vueltas): con 2 s casi todas vencían.
+ */
+export const ESPERA_REMOTA_POR_DEFECTO_MS = 8000;
 
 export interface Config {
   /** Directorio de datos: `~/.agent-memory/` o `AGENT_MEMORY_HOME`. */

@@ -91,8 +91,16 @@ describe("los agentes de la lectora usan lo enlazado", () => {
     const r = await herramienta(m, "memory_search", { consulta: "laptop" });
     expect(Date.now() - inicio).toBeLessThan(800 + 1500);
     expect(r.datos.resultados.map((x: { titulo: string }) => x.titulo)).toEqual(["Nota local"]);
-    expect(r.datos.enlaces).toEqual([{ origen: "trabajo", estado: "sin_respuesta", motivo: null }]);
-    expect((await herramienta(m, "memory_get", { id: 1, origen: "trabajo" })).error).toMatch(/sin_respuesta.*no respondió/);
+    // El motivo dice que venció el plazo y en qué paso: no se confunde con un relé caído o un bloqueo.
+    expect(r.datos.enlaces).toEqual([{ origen: "trabajo", estado: "sin_respuesta", motivo: "plazo de 800 ms vencido en el saludo con la dueña" }]);
+    expect((await herramienta(m, "memory_get", { id: 1, origen: "trabajo" })).error).toMatch(/sin_respuesta.*no respondió \(plazo de 800 ms vencido/);
+  });
+
+  it("con el relé caído, sin_respuesta dice que no se pudo conectar, no que venció el plazo", async () => {
+    const m = await mundo();
+    await m.rele.cerrar();
+    const r = await herramienta(m, "memory_get", { id: 1, origen: "trabajo" });
+    expect(r.error).toMatch(/sin_respuesta.*no respondió \(no se pudo conectar al relé/);
   });
 
   it("una revocación en medio de la sesión da rechazado en la siguiente lectura", async () => {

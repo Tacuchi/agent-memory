@@ -37,7 +37,7 @@ describe("enlace omitido", () => {
     await duena.persona("remoto_interruptor", { encendido: false });
 
     const primera = await buscar(lectora);
-    expect(primera.enlace).toEqual({ origen: "trabajo", estado: "sin_respuesta", motivo: null });
+    expect(primera.enlace).toEqual({ origen: "trabajo", estado: "sin_respuesta", motivo: `plazo de ${ESPERA} ms vencido en el saludo con la dueña` });
 
     const segunda = await buscar(lectora);
     expect(segunda.ms).toBeLessThan(ESPERA);

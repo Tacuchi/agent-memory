@@ -1006,14 +1006,19 @@ export class Remoto {
     if (!destino && !rele) throw new ErrorEnlace("sin_respuesta", enlace.origen, "sin relé configurado");
     let t: Transporte | null = null;
     let reloj: NodeJS.Timeout | undefined;
+    // El paso en curso va en el motivo: un plazo vencido al conectar no se arregla igual que uno esperando la respuesta.
+    let paso = "al conectar";
+    const plazoVencido = (): string => `plazo de ${this.esperaMs} ms vencido ${paso}`;
     const vencido = new Promise<never>((_, mal) => {
-      reloj = setTimeout(() => mal(new ErrorEnlace("sin_respuesta", enlace.origen, null)), this.esperaMs);
+      reloj = setTimeout(() => mal(new ErrorEnlace("sin_respuesta", enlace.origen, plazoVencido())), this.esperaMs);
     });
     const trabajo = (async () => {
       t = destino
         ? await conectarDirecto({ ...destino, buzon: enlace.buzon, esperaMs: this.esperaMs })
         : await this.conectarLectora(rele as { url: string; clave: string }, enlace.buzon, Date.now() + this.esperaMs);
+      paso = "en el saludo con la dueña";
       const sesion = await abrirComoIniciador(t, { yo: this.identidad, otro: enlace.claveDuena, esperaMs: this.esperaMs });
+      paso = "esperando la respuesta";
       // Solo una dueña ≥ 0.4 (que ya dijo su nombre) acepta el campo `nombre` en el pedido (plan 008, P1).
       sesion.enviar(enlace.nombre ? { op, datos, nombre: this.datos.nombrePc() } : { op, datos });
       const respuesta = await sesion.recibir(this.esperaMs);
@@ -1040,6 +1045,11 @@ export class Remoto {
       if (error instanceof ErrorCanal && error.codigo === "rechazado") throw new ErrorEnlace("rechazado", enlace.origen, error.motivo ?? null);
       if (error instanceof ErrorCanal && error.codigo === "version_incompatible") throw new ErrorEnlace("version_incompatible", enlace.origen, null);
       if (error instanceof ErrorRele && error.codigo === "clave_rele") throw new ErrorEnlace("sin_respuesta", enlace.origen, "el relé rechazó la clave");
+      // Los mensajes de ErrorRele y los códigos del canal son texto de esta instalación, nunca de la otra punta.
+      if (error instanceof ErrorRele) throw new ErrorEnlace("sin_respuesta", enlace.origen, error.message);
+      if (error instanceof ErrorCanal && error.codigo === "tiempo") throw new ErrorEnlace("sin_respuesta", enlace.origen, plazoVencido());
+      if (error instanceof ErrorCanal && error.codigo === "cerrado") throw new ErrorEnlace("sin_respuesta", enlace.origen, `la conexión se cerró ${paso}`);
+      if (error instanceof ErrorCanal) throw new ErrorEnlace("sin_respuesta", enlace.origen, `fallo del canal: ${error.codigo}`);
       throw new ErrorEnlace("sin_respuesta", enlace.origen, null);
     } finally {
       clearTimeout(reloj);
