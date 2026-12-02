@@ -5,7 +5,7 @@ import { exportar } from "../export/export.js";
 import { exportarZip } from "../intercambio/exportar.js";
 import { ambitoElegido } from "../intercambio/formato.js";
 import { Importaciones } from "../intercambio/importaciones.js";
-import { TOPE_INDICE_MINIMO, armarIndice } from "../indice/indice.js";
+import { CUPO_POR_CARPETA, TOPE_INDICE_MINIMO, armarIndice } from "../indice/indice.js";
 import { huella } from "../domain/draft.js";
 import { validarTexto, validarTipo } from "../domain/rules.js";
 import { AMBITOS, ReglaError, TIPOS, VALIDACIONES, type Actor, type Ambito, type Contexto } from "../domain/types.js";
@@ -102,7 +102,14 @@ const ESQUEMAS = {
   rechazar_importacion: z.object({ importacion: id, motivo: z.string().optional() }).strict(),
   revision: z.object({}).strict(),
   confirmar_vigencia: z.object({ id }).strict(),
-  indice: z.object({ contexto: contextoObligatorio, tope: z.number().int().min(TOPE_INDICE_MINIMO).max(100_000).optional() }).strict(),
+  indice: z
+    .object({
+      contexto: contextoObligatorio,
+      tope: z.number().int().min(TOPE_INDICE_MINIMO).max(100_000).optional(),
+      // Texto armado por el cliente con el contexto de la carpeta (spec 010); sin él, el índice sale por fecha.
+      consulta: z.string().trim().min(1).max(200).optional(),
+    })
+    .strict(),
   // Enlace remoto, gobierno de la dueña: solo la persona (SOLO_PERSONA).
   remoto_estado: z.object({}).strict(),
   remoto_interruptor: z.object({ encendido: z.boolean() }).strict(),
@@ -212,11 +219,34 @@ export class Api {
     return this[op](datos, actor);
   }
 
-  private indice(d: z.infer<typeof ESQUEMAS.indice>) {
+  private async indice(d: z.infer<typeof ESQUEMAS.indice>) {
     // El servicio puede correr semanas sin reiniciarse: cada inicio de sesión también vence la copia previa.
     this.store.vencerCopiasPrevias();
+    const relevantes = d.consulta ? await this.relevantesALaCarpeta(d.consulta, d.contexto) : null;
     const entradas = this.store.listar(aFiltros(undefined, d.contexto), 100_000);
-    return armarIndice(entradas, d.tope ?? this.topeIndice);
+    return armarIndice(entradas, d.tope ?? this.topeIndice, relevantes);
+  }
+
+  /**
+   * Globales relevantes a la carpeta, en orden: de las primeras {@link CUPO_POR_CARPETA} de la búsqueda local, las que
+   * además coinciden por texto (calibrado con datos reales en el plan 012). Sin enlaces remotos y sin marcar nada como
+   * mostrado. Si la búsqueda falla o no llega en {@link ESPERA_RELEVANCIA_MS}, null: el índice sale por fecha.
+   */
+  private async relevantesALaCarpeta(consulta: string, contexto: Contexto): Promise<number[] | null> {
+    let reloj: NodeJS.Timeout | undefined;
+    const tope = new Promise<null>((ok) => {
+      reloj = setTimeout(() => ok(null), ESPERA_RELEVANCIA_MS);
+      reloj.unref();
+    });
+    const busqueda = this.buscador
+      .buscar(consulta, { filtros: { contexto, ambito: "global" }, limite: CUPO_POR_CARPETA })
+      .then((r) => r.resultados.filter((x) => x.rangoTexto !== null).map((x) => x.entrada.id))
+      .catch(() => null);
+    try {
+      return await Promise.race([busqueda, tope]);
+    } finally {
+      clearTimeout(reloj);
+    }
   }
 
   private salud() {
@@ -604,6 +634,9 @@ function resolverAmbito(ambito: Ambito | undefined, ctx: Contexto, tipo: string)
   if (!ref) throw new ReglaError("ambito_sin_contexto", `no hay un ${ambito} en el directorio de trabajo para el ámbito «${ambito}»`);
   return { ambito, ambitoRef: ref };
 }
+
+/** Lo que el índice espera a la búsqueda de relevancia: deja margen dentro de los ~2 s del hook. */
+export const ESPERA_RELEVANCIA_MS = 800;
 
 function aFiltros(f: z.infer<typeof filtros>, ctx: Contexto | undefined): Filtros {
   return {

@@ -22,7 +22,7 @@ export interface Instalacion {
   cerrar(): Promise<void>;
 }
 
-export async function instalacion(opciones: { esperaMs?: number; direcciones?: () => DireccionPc[] } = {}): Promise<Instalacion> {
+export async function instalacion(opciones: { esperaMs?: number; esperaBusquedaMs?: number; direcciones?: () => DireccionPc[] } = {}): Promise<Instalacion> {
   const { dir, limpiar } = dirTemporal("agent-memory-remoto-");
   let desfase = 0;
   const base = cargarConfig({ AGENT_MEMORY_HOME: dir });
@@ -32,6 +32,7 @@ export async function instalacion(opciones: { esperaMs?: number; direcciones?: (
     dirWeb: null,
     reloj: () => new Date(Date.now() + desfase),
     ...(opciones.direcciones ? { direcciones: opciones.direcciones } : {}),
+    ...(opciones.esperaBusquedaMs !== undefined ? { esperaBusquedaMs: opciones.esperaBusquedaMs } : {}),
   });
   const token = leerToken(config.tokenPath);
   const llamar = async (op: string, cuerpo: object, cabeceras: Record<string, string>) => {

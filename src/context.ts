@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { Ambito, Contexto } from "./domain/types.js";
 
 // Resolución del contexto: la hace el proceso del cliente (MCP o CLI) desde su propio
@@ -21,6 +21,17 @@ export interface OpcionesContexto {
 export function resolverContexto(cwd: string, opciones: OpcionesContexto = {}): Contexto {
   const dir = canonica(cwd);
   return { repo: resolverRepo(dir), proyecto: resolverProyecto(dir, opciones.proyectos ?? {}) };
+}
+
+/**
+ * Texto con que el índice de inicio busca lo relevante a la carpeta (spec 010): el nombre del proyecto o, sin proyecto,
+ * el de la carpeta. El repo no entra: en un repo que agrupa varios proyectos (un hub) su nombre arrastra entradas de
+ * todos. Sin proyecto ni repo no hay consulta y el índice sale por fecha.
+ */
+export function consultaIndice(contexto: Contexto, cwd: string): string | null {
+  if (contexto.proyecto) return contexto.proyecto.replace(/^proyecto:/, "");
+  if (!contexto.repo) return null;
+  return basename(canonica(cwd)) || null;
 }
 
 /**

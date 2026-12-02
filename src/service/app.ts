@@ -34,7 +34,14 @@ export function dirWebPorDefecto(): string | null {
 /** Raíz de composición del servicio: almacén, búsqueda, token y HTTP sobre el directorio de datos. */
 export async function arrancarServicio(
   config: Config,
-  opciones: { embedder?: EmbedderCompleto | null; dirWeb?: string | null; reloj?: () => Date; direcciones?: () => DireccionPc[] } = {},
+  opciones: {
+    embedder?: EmbedderCompleto | null;
+    dirWeb?: string | null;
+    reloj?: () => Date;
+    direcciones?: () => DireccionPc[];
+    /** Tope de espera de cada enlace en una búsqueda; las pruebas lo acortan. */
+    esperaBusquedaMs?: number;
+  } = {},
 ): Promise<App> {
   // El modelo real pasa por el autochequeo: si sus vectores salen rotos en esta CPU, todo queda en modo texto.
   const embedder = opciones.embedder === undefined ? new EmbedderVerificado(new TransformersEmbedder(modeloFijado())) : opciones.embedder;
@@ -43,7 +50,11 @@ export async function arrancarServicio(
   const buscador = new Buscador(store, embedder);
   // El conector de la dueña sale hacia el relé solo con el interruptor encendido; el modo directo escucha solo con el
   // interruptor encendido y una dirección elegida por la persona.
-  const remoto = new Remoto(store, buscador, { esperaMs: config.remoto.esperaMs, ...(opciones.direcciones ? { direcciones: opciones.direcciones } : {}) });
+  const remoto = new Remoto(store, buscador, {
+    esperaMs: config.remoto.esperaMs,
+    ...(opciones.esperaBusquedaMs !== undefined ? { esperaBusquedaMs: opciones.esperaBusquedaMs } : {}),
+    ...(opciones.direcciones ? { direcciones: opciones.direcciones } : {}),
+  });
   const api = new Api(store, buscador, version(), {
     remoto,
     topeIndice: config.topeIndice,
@@ -51,6 +62,9 @@ export async function arrancarServicio(
     dirExportaciones: config.exportacionesPath,
   });
   const servicio = await iniciarServicio({ api, token, port: config.port, dirWeb: opciones.dirWeb === undefined ? dirWebPorDefecto() : opciones.dirWeb });
+  // El modelo se carga de fondo, ya atendiendo: la primera búsqueda no paga la carga ni el autochequeo. Si no carga, la
+  // búsqueda cae a texto y lo dice, como siempre.
+  void embedder?.embedQuery("agent-memory").catch(() => undefined);
   const regeneracion = store.regenerarVectores().catch(() => 0);
   remoto.reconciliar();
   return {

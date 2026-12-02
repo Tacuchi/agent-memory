@@ -56,6 +56,11 @@ export type EstadoEnlace = "ok" | "sin_respuesta" | "rechazado" | "version_incom
 /** Tras un `sin_respuesta`, las búsquedas omiten ese enlace 30 s, el doble con cada fallo seguido, hasta 5 min. */
 export const OMISION_INICIAL_MS = 30_000;
 export const OMISION_MAXIMA_MS = 300_000;
+/**
+ * Lo más que una búsqueda espera a cada enlace (spec 010): lo local no queda retenido por una máquina apagada. Las
+ * lecturas que nombran un origen esperan el plazo completo.
+ */
+export const ESPERA_BUSQUEDA_ENLACES_MS = 4000;
 
 /** Error de un pedido a un enlace: el estado que la lectora muestra en `enlaces`. */
 export class ErrorEnlace extends ReglaError {
@@ -77,6 +82,8 @@ function mensajeEstado(estado: string, origen: string, motivo: string | null): s
 
 export interface OpcionesRemoto {
   esperaMs?: number;
+  /** Tope de espera de cada enlace en una búsqueda; por defecto {@link ESPERA_BUSQUEDA_ENLACES_MS}. */
+  esperaBusquedaMs?: number;
   env?: NodeJS.ProcessEnv;
   /** Direcciones de esta PC para el modo directo; por defecto, las del sistema. Las pruebas inyectan las suyas. */
   direcciones?: () => DireccionPc[];
@@ -121,6 +128,24 @@ const PEDIDO = z.discriminatedUnion("op", [
 const PEDIDO_ENLACE = z.object({ op: z.literal("enlazar"), dispositivo: z.string().trim().min(1).max(80) }).strict();
 const NOMBRE_ORIGEN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
+/**
+ * Un enlace que no respondió y hasta cuándo las búsquedas no lo esperan. `enCurso`: la omisión la puso una búsqueda que
+ * dejó de esperar un pedido que sigue vivo; cuando ese pedido falla, el fallo ya está contado.
+ */
+interface Omision {
+  fallos: number;
+  hasta: number;
+  motivo: string | null;
+  enCurso: boolean;
+}
+
+/** Canal de control con el relé y su informe periódico: el intervalo se corta al dejar el control, no al llegar el cierre. */
+interface ControlRele {
+  activa: boolean;
+  canal: CanalControl | null;
+  periodico: NodeJS.Timeout | null;
+}
+
 interface Escucha {
   activa: boolean;
   transporte: Transporte | null;
@@ -130,18 +155,19 @@ export class Remoto {
   readonly datos: DatosRemotos;
   private readonly identidad: Identidad;
   private readonly esperaMs: number;
+  private readonly esperaBusquedaMs: number;
   private readonly env: NodeJS.ProcessEnv;
   /** Secreto de cada código vivo, solo en memoria: la base guarda la huella. */
   private readonly secretos = new Map<string, Buffer>();
   private readonly escuchas = new Map<string, Escucha>();
   private readonly enCurso = new Map<string, Promise<unknown>>();
   /** Enlaces que no respondieron: hasta cuándo las búsquedas no los esperan. Solo en memoria. */
-  private readonly omisiones = new Map<string, { fallos: number; hasta: number; motivo: string | null }>();
+  private readonly omisiones = new Map<string, Omision>();
   private readonly revision: NodeJS.Timeout;
   private cerrado = false;
   /** Huella pública de esta PC ante el relé. */
   readonly huella: string;
-  private control: { activa: boolean; canal: CanalControl | null } | null = null;
+  private control: ControlRele | null = null;
   private informeProgramado: NodeJS.Timeout | null = null;
   private readonly direcciones: () => DireccionPc[];
   private readonly directo: EstadoDirecto = { clave: null, servidor: null, estado: "apagado", motivo: null, error: null, reintento: null, pausa: REINTENTO_DIRECTO_INICIAL_MS };
@@ -158,6 +184,7 @@ export class Remoto {
     this.identidad = cargarIdentidad(this.datos.identidad());
     this.huella = huellaDe(this.identidad.publica);
     this.esperaMs = opciones.esperaMs ?? ESPERA_REMOTA_POR_DEFECTO_MS;
+    this.esperaBusquedaMs = opciones.esperaBusquedaMs ?? ESPERA_BUSQUEDA_ENLACES_MS;
     this.env = opciones.env ?? process.env;
     this.direcciones = opciones.direcciones ?? (() => direccionesDeLaPc());
     this.revision = setInterval(() => this.reconciliar(), REVISAR_ESCUCHAS_MS);
@@ -438,12 +465,13 @@ export class Remoto {
 
   /** Manda el informe ahora si el canal está abierto; si no, sale al conectar. */
   informar(): void {
+    if (this.cerrado) return;
     this.control?.canal?.enviar(this.informe());
   }
 
   /** Tras un cambio de uso: un solo informe en el próximo segundo, aunque haya muchas lecturas seguidas. */
   private informarPronto(): void {
-    if (this.informeProgramado || !this.control?.canal) return;
+    if (this.cerrado || this.informeProgramado || !this.control?.canal) return;
     this.informeProgramado = setTimeout(() => {
       this.informeProgramado = null;
       this.informar();
@@ -452,14 +480,13 @@ export class Remoto {
   }
 
   private abrirControl(): void {
-    const control: { activa: boolean; canal: CanalControl | null } = { activa: true, canal: null };
+    const control: ControlRele = { activa: true, canal: null, periodico: null };
     this.control = control;
     void (async () => {
       let pausa = 250;
       while (control.activa && !this.cerrado) {
         const rele = this.datos.rele();
         if (!rele) break;
-        let reloj: NodeJS.Timeout | undefined;
         try {
           const canal = await conectarControl({ url: rele.url, clave: rele.clave, pc: this.huella, env: this.env });
           if (!control.activa) {
@@ -471,13 +498,16 @@ export class Remoto {
           const cerrado = new Promise<void>((ok) => canal.alCerrar(ok));
           canal.alMensaje((m) => void this.atenderOrden(canal, m));
           canal.enviar(this.informe());
-          reloj = setInterval(() => canal.enviar(this.informe()), INFORME_CADA_MS);
-          reloj.unref();
+          control.periodico = setInterval(() => {
+            if (control.activa && !this.cerrado) canal.enviar(this.informe());
+          }, INFORME_CADA_MS);
+          control.periodico.unref();
           await cerrado;
         } catch {
           // relé caído, bloqueado o sin red: se reintenta con espera creciente
         } finally {
-          clearInterval(reloj);
+          if (control.periodico) clearInterval(control.periodico);
+          control.periodico = null;
           control.canal = null;
         }
         if (!control.activa || this.cerrado) break;
@@ -490,6 +520,9 @@ export class Remoto {
   private dejarControl(): void {
     if (!this.control) return;
     this.control.activa = false;
+    // El cierre del canal llega cuando el relé contesta; el informe periódico se corta ya, antes de cerrar la base.
+    if (this.control.periodico) clearInterval(this.control.periodico);
+    this.control.periodico = null;
     this.control.canal?.cerrar();
     this.control = null;
   }
@@ -935,7 +968,12 @@ export class Remoto {
       this.omisiones.delete(origen);
       return r;
     } catch (error) {
-      if (error instanceof ErrorEnlace && error.estado === "sin_respuesta") this.omitirDesdeAhora(origen, error.motivo);
+      if (error instanceof ErrorEnlace && error.estado === "sin_respuesta") {
+        const previa = this.omisiones.get(origen);
+        // Una búsqueda ya contó este fallo al dejar de esperarlo: se conserva su omisión sin sumar otro.
+        if (previa?.enCurso) previa.enCurso = false;
+        else this.omitirDesdeAhora(origen, error.motivo);
+      }
       // Cualquier otra respuesta (un rechazo, una entrada que no está) prueba que el enlace responde.
       else this.omisiones.delete(origen);
       throw error;
@@ -944,10 +982,30 @@ export class Remoto {
     }
   }
 
-  private omitirDesdeAhora(origen: string, motivo: string | null): void {
+  private omitirDesdeAhora(origen: string, motivo: string | null, enCurso = false): void {
     const fallos = (this.omisiones.get(origen)?.fallos ?? 0) + 1;
     const plazo = Math.min(OMISION_INICIAL_MS * 2 ** (fallos - 1), OMISION_MAXIMA_MS);
-    this.omisiones.set(origen, { fallos, hasta: this.store.ahora().getTime() + plazo, motivo });
+    this.omisiones.set(origen, { fallos, hasta: this.store.ahora().getTime() + plazo, motivo, enCurso });
+  }
+
+  /**
+   * Un pedido de búsqueda con el tope de espera de las búsquedas. Si vence, el enlace queda omitido como si no hubiera
+   * respondido; el pedido sigue de fondo y su resultado solo ajusta la omisión.
+   */
+  private pedirConTope(origen: string, datos: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const pedido = this.pedir(origen, "buscar", datos);
+    if (this.esperaBusquedaMs >= this.esperaMs) return pedido;
+    let reloj: NodeJS.Timeout | undefined;
+    const tope = new Promise<never>((_, mal) => {
+      reloj = setTimeout(() => {
+        const motivo = `no respondió en ${formatoSegundos(this.esperaBusquedaMs)}; la búsqueda siguió sin esperarlo`;
+        this.omitirDesdeAhora(origen, motivo, true);
+        mal(new ErrorEnlace("sin_respuesta", origen, motivo));
+      }, this.esperaBusquedaMs);
+      reloj.unref();
+    });
+    pedido.catch(() => undefined);
+    return Promise.race([pedido, tope]).finally(() => clearTimeout(reloj));
   }
 
   /**
@@ -970,7 +1028,7 @@ export class Remoto {
           };
         }
         try {
-          const r = await this.pedir(e.origen, "buscar", limpiar({ consulta, filtros, limite }));
+          const r = await this.pedirConTope(e.origen, limpiar({ consulta, filtros, limite }));
           return { origen: e.origen, estado: "ok" as EstadoEnlace, motivo: null, resultados: (r.resultados as unknown[] | undefined) ?? [] };
         } catch (error) {
           const fallo = error instanceof ErrorEnlace ? error : new ErrorEnlace("sin_respuesta", e.origen, null);
@@ -1152,4 +1210,9 @@ function idsDeRespuesta(r: Record<string, unknown>): number[] {
   tomar(r.entrada);
   if (typeof r.id === "number") ids.add(r.id);
   return [...ids].slice(0, 100);
+}
+
+/** «4 s», «0,3 s»: el tope de espera dicho como lo lee la persona. */
+function formatoSegundos(ms: number): string {
+  return `${(ms / 1000).toLocaleString("es")} s`;
 }

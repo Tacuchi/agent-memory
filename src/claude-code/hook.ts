@@ -1,6 +1,6 @@
 import { ClienteServicio } from "../client.js";
 import { cargarConfig } from "../config.js";
-import { resolverContexto } from "../context.js";
+import { consultaIndice, resolverContexto } from "../context.js";
 import { INDICACION_TRAS_COMPACTAR, type Indice } from "../indice/indice.js";
 import { arrancarSeparado } from "../service/daemon.js";
 
@@ -24,11 +24,13 @@ export async function hookSessionStart(entrada: EntradaHook, env: NodeJS.Process
   try {
     const config = cargarConfig(env);
     esperaMs = config.esperaHookMs;
-    const contexto = resolverContexto(entrada.cwd ?? process.cwd(), { proyectos: config.proyectos });
+    const cwd = entrada.cwd ?? process.cwd();
+    const contexto = resolverContexto(cwd, { proyectos: config.proyectos });
+    const consulta = consultaIndice(contexto, cwd);
     const trabajo = (async () => {
       const arranque = await arrancarSeparado(config, esperaMs);
       if (!arranque.salud) return avisoSinServicio(esperaMs);
-      const indice = await new ClienteServicio(config).llamar<Indice>("indice", { contexto, tope: config.topeIndice });
+      const indice = await new ClienteServicio(config).llamar<Indice>("indice", { contexto, tope: config.topeIndice, ...(consulta ? { consulta } : {}) });
       // Solo tras compactar: al iniciar, reanudar, limpiar o bifurcar no hay nada nuevo que proponer guardar.
       const compactada = entrada.source === "compact";
       return {
@@ -51,9 +53,14 @@ export function jsonHook(salida: SalidaHook): string {
   });
 }
 
-function lineaVisible(indice: Indice, compactada: boolean): string {
-  const fuera = indice.fuera > 0 ? ` (${indice.fuera} fuera, con memory_search)` : "";
-  return `agent-memory · índice cargado: ${indice.incluidas} entradas${fuera}${compactada ? "; el agente revisa qué vale guardar" : ""}`;
+export function lineaVisible(indice: Indice, compactada: boolean): string {
+  // Un servicio anterior no manda `porCarpeta`: la línea sale como antes.
+  const partes = [
+    ...(indice.porCarpeta ? [`${indice.porCarpeta} por esta carpeta`] : []),
+    ...(indice.fuera > 0 ? [`${indice.fuera} fuera, con memory_search`] : []),
+  ];
+  const detalle = partes.length ? ` (${partes.join("; ")})` : "";
+  return `agent-memory · índice cargado: ${indice.incluidas} entradas${detalle}${compactada ? "; el agente revisa qué vale guardar" : ""}`;
 }
 
 /** Un aviso lo ven los dos: el agente para no inventar, la persona para saber que la memoria no está. */

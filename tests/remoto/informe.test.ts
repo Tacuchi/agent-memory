@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { INFORME_CADA_MS } from "../../src/remoto/remoto.js";
 import type { Rele } from "../../src/remoto/rele.js";
 import { conectarRele } from "../../src/remoto/transporte.js";
 import { CLAVE_RELE, enlazar, esperar, instalacion, releLocal, type Instalacion } from "./instalaciones.js";
@@ -98,5 +99,28 @@ describe("informe de cada PC al relé", () => {
     for (let i = 0; i < 3; i++) await fetch(`${http}/`, { headers: { authorization: "Bearer clave-mala-clave-mala-clave-mala" } });
     const [d] = rele.estado.vista("prueba", 256).desconocidas;
     expect(d).toMatchObject({ rechazos: 3 });
+  });
+});
+
+// Plan 012, F4 (spec 010, AC-09): apagar el servicio no deja un informe periódico que lea la base ya cerrada.
+describe("apagado con el canal de control abierto", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("tras cerrar el remoto y la base, el informe periódico no vuelve a correr", async () => {
+    // Solo el intervalo del informe va con reloj falso: el relé, los sockets y las esperas siguen con el reloj real.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const rele = await releLocal();
+    abiertos.push(rele);
+    const duena = await instalacion();
+    expect((await duena.agente("enlace_rele", { url: rele.url, clave: CLAVE_RELE })).status).toBe(200);
+    await duena.persona("remoto_interruptor", { encendido: true });
+    await esperar(() => Boolean(rele.estado.vista("prueba", 256).pcs.find((p) => p.huella === duena.app.remoto.huella)?.informe));
+
+    // El orden del apagado real: primero el remoto, la base después, antes de que llegue el cierre del canal.
+    duena.app.remoto.cerrar();
+    duena.app.store.close();
+    expect(() => vi.advanceTimersByTime(INFORME_CADA_MS * 2)).not.toThrow();
+
+    await duena.cerrar().catch(() => undefined);
   });
 });
