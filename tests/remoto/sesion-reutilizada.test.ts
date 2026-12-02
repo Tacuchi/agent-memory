@@ -39,6 +39,16 @@ async function validada(i: Instalacion, titulo: string): Promise<number> {
   return (await i.app.store.crear({ tipo: "leccion", titulo, contenido: `${titulo} ${MARCA}`, ambito: "global", ambitoRef: null }, { actor: "agente", confirmado: true })).entrada.id;
 }
 
+function buzonDe(m: Mundo): string {
+  return (m.duena.app.remoto.datos.dispositivos()[0] as { buzon: string }).buzon;
+}
+
+/** Apaga la dueña y espera a que el relé procese su salida: si no, la lectora puede emparejarse con un extremo que se cierra. */
+async function apagarDuena(m: Mundo): Promise<void> {
+  await m.duena.persona("remoto_interruptor", { encendido: false });
+  await esperar(() => m.rele.extremos(buzonDe(m)) === 0);
+}
+
 async function enlaceDe(lectora: Instalacion): Promise<{ conexion_viva: boolean; usado_en: string | null }> {
   const { datos } = await lectora.agente("enlace_estado");
   return datos.enlaces[0];
@@ -56,9 +66,8 @@ type Paso = "responder" | "responder_y_cerrar" | "cerrar_sin_responder" | "calla
  * dueña anterior (cierra tras cada respuesta), una que se va antes de responder o una que se cuelga sin cerrar.
  */
 async function duenaFalsa(m: Mundo, pasos: Paso[]): Promise<{ conexiones: () => number; pedidos: () => number }> {
-  await m.duena.persona("remoto_interruptor", { encendido: false });
+  await apagarDuena(m);
   const d = m.duena.app.remoto.datos.dispositivos()[0] as { buzon: string; clavePublica: string };
-  await esperar(() => m.rele.extremos(d.buzon) === 0);
   const yo = cargarIdentidad(m.duena.app.remoto.datos.identidad());
   let conexiones = 0;
   let pedidos = 0;
@@ -106,6 +115,8 @@ describe("lecturas seguidas reutilizan la sesión cifrada (F1)", () => {
   it("ráfaga por relé: cuatro lecturas, una sola conexión de la lectora; la dueña registra y suma cuatro pedidos (AC-01, AC-06)", async () => {
     const m = await mundo();
     const id = await validada(m.duena, "Entrada de la ráfaga");
+    // La dueña ya escucha el buzón del dispositivo: lo que se cuente después es de la lectora.
+    await esperar(() => m.rele.extremos(buzonDe(m)) === 1);
     const antes = m.rele.aceptadas();
     const registro = registroDe(m);
     for (let i = 0; i < 4; i++) {
@@ -143,13 +154,14 @@ describe("lecturas seguidas reutilizan la sesión cifrada (F1)", () => {
     const id = await validada(m.duena, "Antes de revocar");
     expect((await m.lectora.agente("leer", { id, origen: "trabajo" })).status).toBe(200);
     expect((await enlaceDe(m.lectora)).conexion_viva).toBe(true);
-    const antes = m.rele.aceptadas();
     await m.duena.persona("remoto_revocar", { id: m.id });
     const r = await m.lectora.agente("leer", { id, origen: "trabajo" });
     expect(r.datos.error).toMatchObject({ codigo: "rechazado" });
     expect(r.datos.error.mensaje).toContain("revocado");
-    // Fue por la sesión abierta: la lectora no volvió a conectar. Tras el rechazo la sesión se descarta.
-    expect(m.rele.aceptadas()).toBe(antes);
+    // Fue por la sesión abierta: la dueña lo rechazó como pedido («leer»), no en un saludo nuevo («conexion»).
+    const [rechazo] = m.duena.app.remoto.datos.registro({ dispositivoId: m.id, soloRechazos: true });
+    expect(rechazo).toMatchObject({ herramienta: "leer", motivo: "revocado" });
+    // Tras el rechazo la sesión se descarta.
     await esperar(async () => !(await enlaceDe(m.lectora)).conexion_viva);
   });
 
@@ -211,9 +223,7 @@ describe("la conexión reutilizada se cierra sola y se reconecta (F2)", () => {
 describe("el relé avisa en el acto que la dueña no está (F3)", () => {
   it("laptop apagada: memory_get con origen falla con el motivo de ausencia en menos de la mitad del plazo (AC-07)", async () => {
     const m = await mundo({ esperaMs: 6000 });
-    await m.duena.persona("remoto_interruptor", { encendido: false });
-    const d = m.duena.app.remoto.datos.dispositivos()[0] as { buzon: string };
-    await esperar(() => m.rele.extremos(d.buzon) === 0);
+    await apagarDuena(m);
     const inicio = Date.now();
     const r = await m.lectora.agente("leer", { id: 1, origen: "trabajo" });
     expect(Date.now() - inicio).toBeLessThan(3000);
@@ -224,9 +234,7 @@ describe("el relé avisa en el acto que la dueña no está (F3)", () => {
   it("dueña reconectando: si entra dentro del margen, la lectura responde (AC-07)", async () => {
     const m = await mundo({ esperaMs: 6000 });
     const id = await validada(m.duena, "Entrada tras volver");
-    await m.duena.persona("remoto_interruptor", { encendido: false });
-    const d = m.duena.app.remoto.datos.dispositivos()[0] as { buzon: string };
-    await esperar(() => m.rele.extremos(d.buzon) === 0);
+    await apagarDuena(m);
     const lectura = m.lectora.agente("leer", { id, origen: "trabajo" });
     await new Promise((ok) => setTimeout(ok, 300));
     await m.duena.persona("remoto_interruptor", { encendido: true });
@@ -237,9 +245,7 @@ describe("el relé avisa en el acto que la dueña no está (F3)", () => {
   it("memory_search con la dueña ausente devuelve el enlace sin_respuesta con el motivo de ausencia antes de los 4 s (AC-07)", async () => {
     const m = await mundo({ esperaMs: 6000 });
     await validada(m.lectora, "Nota local");
-    await m.duena.persona("remoto_interruptor", { encendido: false });
-    const d = m.duena.app.remoto.datos.dispositivos()[0] as { buzon: string };
-    await esperar(() => m.rele.extremos(d.buzon) === 0);
+    await apagarDuena(m);
     const inicio = Date.now();
     const r = await m.lectora.agente("buscar", { consulta: MARCA });
     expect(Date.now() - inicio).toBeLessThan(4000);
@@ -249,7 +255,7 @@ describe("el relé avisa en el acto que la dueña no está (F3)", () => {
   it("con un relé que no avisa, la lectora nueva espera su plazo como antes (AC-09)", async () => {
     // Un margen mayor que el plazo equivale a un relé anterior, que ignora la cabecera de rol.
     const m = await mundo({ rele: { graciaDuenaMs: 600_000 }, esperaMs: 800 });
-    await m.duena.persona("remoto_interruptor", { encendido: false });
+    await apagarDuena(m);
     await expect(m.lectora.app.remoto.pedir("trabajo", "listar", {})).rejects.toMatchObject({
       estado: "sin_respuesta",
       motivo: "plazo de 800 ms vencido en el saludo con la dueña",

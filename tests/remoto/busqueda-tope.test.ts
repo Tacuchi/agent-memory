@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { crearRele } from "../../src/remoto/rele.js";
 import { OMISION_INICIAL_MS } from "../../src/remoto/remoto.js";
-import { CLAVE_RELE, enlazar, instalacion, type Instalacion } from "./instalaciones.js";
+import { CLAVE_RELE, enlazar, esperar, instalacion, type Instalacion } from "./instalaciones.js";
 
 // Plan 012, F3 (spec 010, AC-08): una búsqueda espera a un enlace que no responde solo hasta su tope y devuelve lo
 // local; las lecturas que nombran el origen esperan el plazo completo.
@@ -24,6 +24,9 @@ async function mundo() {
   await enlazar(duena, lectora, rele);
   await lectora.app.store.crear({ tipo: "leccion", titulo: "Nota local", contenido: "nota sobre la laptop", ambito: "global", ambitoRef: null }, { actor: "agente", confirmado: true });
   await duena.persona("remoto_interruptor", { encendido: false });
+  // Que el relé procese la salida de la dueña: si no, la lectora se empareja con un extremo que se está cerrando.
+  const buzon = (duena.app.remoto.datos.dispositivos()[0] as { buzon: string }).buzon;
+  await esperar(() => rele.extremos(buzon) === 0);
   return { duena, lectora };
 }
 

@@ -8,7 +8,7 @@ import { AVISO_EXTERNO, crearServidorMcp } from "../../src/mcp/server.js";
 import { descercar } from "../helpers/cerco.js";
 import type { Rele } from "../../src/remoto/rele.js";
 import { RAIZ } from "../helpers/servicio.js";
-import { enlazar, instalacion, releLocal, type Instalacion } from "./instalaciones.js";
+import { enlazar, esperar, instalacion, releLocal, type Instalacion } from "./instalaciones.js";
 
 const MARCA = "cadena-marcada-lectora-3d7e";
 const CONTEXTO = { repo: null, proyecto: null };
@@ -87,6 +87,8 @@ describe("los agentes de la lectora usan lo enlazado", () => {
     await validada(m.lectora, "Nota local", "nota sobre la laptop");
     await validada(m.duena, "Nota remota", "nota sobre la laptop");
     await m.duena.persona("remoto_interruptor", { encendido: false });
+    // Que el relé procese la salida de la dueña: si no, la lectora se empareja con un extremo que se está cerrando.
+    await esperar(() => m.rele.extremos((m.duena.app.remoto.datos.dispositivos()[0] as { buzon: string }).buzon) === 0);
     const inicio = Date.now();
     const r = await herramienta(m, "memory_search", { consulta: "laptop" });
     expect(Date.now() - inicio).toBeLessThan(800 + 1500);
