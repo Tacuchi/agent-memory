@@ -78,7 +78,8 @@ export interface Bloqueo {
 }
 
 export interface Estado {
-  rele: { version: string; encendido_desde: string; conexiones: number; tope: number };
+  /** `sin_uso_par_s` falta en un relé de una versión anterior a la spec 011. */
+  rele: { version: string; encendido_desde: string; conexiones: number; tope: number; sin_uso_par_s?: number };
   pcs: Pc[];
   desconocidas: Desconocida[];
   bloqueos: Bloqueo[];

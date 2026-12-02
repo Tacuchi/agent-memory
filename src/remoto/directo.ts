@@ -14,7 +14,7 @@ import { WebSocketServer } from "ws";
 import { ReglaError } from "../domain/types.js";
 import type { Transporte } from "./canal.js";
 import type { LimiteIntentos } from "./limite.js";
-import { INACTIVIDAD_POR_DEFECTO_MS, TOPE_MENSAJE_POR_DEFECTO } from "./rele.js";
+import { SIN_USO_PAR_POR_DEFECTO_MS, TOPE_MENSAJE_POR_DEFECTO } from "./rele.js";
 import { transporteDe } from "./transporte.js";
 
 export const PUERTO_DIRECTO_POR_DEFECTO = 47822;
@@ -133,7 +133,8 @@ export interface ServidorDirecto {
 
 /** Abre el servidor del modo directo; rechaza si no puede escuchar (la dirección no está o el puerto está ocupado). */
 export async function abrirServidorDirecto(op: OpcionesServidorDirecto): Promise<ServidorDirecto> {
-  const inactividadMs = op.inactividadMs ?? INACTIVIDAD_POR_DEFECTO_MS;
+  // Una conexión directa es un par: la lectora la reutiliza y se cierra a los 50 s sin uso (spec 011).
+  const inactividadMs = op.inactividadMs ?? SIN_USO_PAR_POR_DEFECTO_MS;
   const wss = new WebSocketServer({ noServer: true, maxPayload: TOPE_MENSAJE_POR_DEFECTO, perMessageDeflate: false });
   const ipDe = (req: IncomingMessage) => req.socket.remoteAddress ?? null;
   // Sin upgrade no hay nada que servir: la API local no vive aquí. Cuenta como intento fallido.

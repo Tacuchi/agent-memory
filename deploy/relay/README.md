@@ -28,6 +28,16 @@ relay limits failed key attempts by itself.
 - **Long-lived connections.** Both PCs keep a WebSocket open to the relay. Plans that stop or sleep the service drop
   those connections.
 
+- **Pair idle time (optional).** Reads in a row reuse one connection between the two PCs; the relay closes it after
+  50 s without traffic. Set `AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS` (whole seconds, 10 to 600) to change it; any
+  other value stops the relay at startup, and the startup log says the value in use. Behind Cloudflare keep it under
+  100: Cloudflare closes an idle WebSocket at 100 s, and a higher value only means Cloudflare closes it first.
+
+- **Owner-absent notice.** When a reader enters a mailbox and the owner is not connected (laptop off or asleep), the
+  relay closes the reader after 2 s with WebSocket close code `4004` (`duena_ausente`), so the read fails fast with
+  "la otra máquina no está conectada al relé". The close code travels inside the WebSocket connection, so a proxy
+  that forwards WebSockets passes it on. Nothing to configure.
+
 ## Fly.io
 
 Checked against Fly's documentation on 2026-11-17: Fly Proxy terminates HTTPS and sets `Fly-Client-IP` to the
@@ -72,6 +82,8 @@ paid instance is the reliable choice.
    - `AGENT_MEMORY_RELAY_IP_HEADER`: `x-real-ip` when the domain points straight at the server. Traefik sets
      `X-Real-Ip` from the TCP connection, as long as you have not told it to trust forwarded headers from everyone
      (`forwardedHeaders.trustedIPs` with `0.0.0.0/0`).
+   - `AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS` (optional): the pair idle time, 50 s if unset. It lives in the
+     container's environment, so it survives redeploys.
 4. Behind Cloudflare (proxied DNS record), keep the default `cf-connecting-ip` and let only Cloudflare's ranges in, or
    anyone who finds the server's IP can send a fake header. [`traefik-dynamic.yml`](traefik-dynamic.yml) does that.
 

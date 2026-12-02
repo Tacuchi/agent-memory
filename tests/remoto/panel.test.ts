@@ -32,7 +32,7 @@ function jwt(privada: KeyObject, kid: string, datos: Record<string, unknown>): s
 const ahora = () => Math.floor(Date.now() / 1000);
 const valido = () => jwt(CLAVE.privada, CLAVE.kid, { aud: [AUD], iss: `https://${EQUIPO}.cloudflareaccess.com`, exp: ahora() + 600, email: "persona@ejemplo.org" });
 
-async function rele(conAcceso = true): Promise<{ r: Rele; http: string }> {
+async function rele(conAcceso = true, sinUsoParMs?: number): Promise<{ r: Rele; http: string }> {
   const { dir, limpiar } = dirTemporal("agent-memory-panel-");
   mkdirSync(join(dir, "assets"));
   writeFileSync(join(dir, "index.html"), "<!doctype html><title>panel</title>");
@@ -40,6 +40,7 @@ async function rele(conAcceso = true): Promise<{ r: Rele; http: string }> {
   const r = await crearRele({
     clave: CLAVE_RELE,
     dirPanel: dir,
+    ...(sinUsoParMs !== undefined ? { sinUsoParMs } : {}),
     ...(conAcceso ? { acceso: { equipo: EQUIPO, aud: AUD, obtenerCertificados: async () => ({ keys: [CLAVE.jwk] }) } } : {}),
   });
   abiertos.push(r, { cerrar: limpiar });
@@ -85,7 +86,14 @@ describe("panel detrás de Cloudflare Access", () => {
     expect((await fetch(`${http}/dashboard/assets/app.js`, conJwt(valido()))).headers.get("content-type")).toContain("javascript");
     expect((await fetch(`${http}/dashboard/assets/..%2f..%2fpackage.json`, conJwt(valido()))).status).toBe(404);
     const estado = await (await fetch(`${http}/dashboard/api/estado`, conJwt(valido()))).json();
-    expect(estado).toMatchObject({ rele: { tope: 256 }, pcs: [], desconocidas: [], bloqueos: [] });
+    // Sin la variable, el tiempo sin uso del par es 50 s (spec 011, AC-02).
+    expect(estado).toMatchObject({ rele: { tope: 256, sin_uso_par_s: 50 }, pcs: [], desconocidas: [], bloqueos: [] });
+  });
+
+  it("la API del panel muestra el tiempo sin uso del par con que arrancó el relé (spec 011, AC-03)", async () => {
+    const { http } = await rele(true, 90_000);
+    const estado = await (await fetch(`${http}/dashboard/api/estado`, conJwt(valido()))).json();
+    expect(estado.rele.sin_uso_par_s).toBe(90);
   });
 
   it("las acciones exigen el origen del mismo host y validan el cuerpo", async () => {

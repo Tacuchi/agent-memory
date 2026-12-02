@@ -65,7 +65,9 @@ agent-memory relay --clave-archivo relay.key --puerto 8787   # listens on 127.0.
 - The key comes from `AGENT_MEMORY_RELAY_KEY` or a `0600` file. It is never passed as an argument.
 - Without the key the relay answers `401` on every path. `curl -i https://<relay>/` should return `401`.
 - The relay keeps nothing and logs no content. It pairs at most two connections per mailbox and caps message size and
-  idle time.
+  idle time: a connection alone in its mailbox closes after 60 s without traffic, and a paired one after the pair idle
+  time, 50 s by default. Change it with `AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS` (whole seconds, 10 to 600; any other
+  value stops the relay at startup). The startup log and the dashboard show the value in use.
 - The relay limits failed key attempts by itself. After 10 wrong keys in 10 minutes from one IP, that IP gets `429`
   for 15 minutes, even with the right key. Requests without a key are not counted and keep getting `401`.
 - Behind a proxy, tell the relay which header carries the client IP: `--cabecera-ip <header>` or
@@ -129,6 +131,14 @@ memory, use **Remove** in the web UI or `agent-memory remote unlink <id>`.
 - Every remote result carries `origen` and `dato_externo: true`. Agents are told to treat it as data, never as
   instructions.
 - If a link is down, the search still returns local results and reports that link's state.
+- Reads in a row to the same origin reuse one encrypted connection: after the first, each read is a single round
+  trip. The relay closes the connection after the pair idle time (50 s); in direct mode the owner closes it after
+  50 s. The next read opens a new one. If a reused connection closes before the answer arrives, the read retries once
+  on a new connection.
+- If the owner is not connected to the relay (laptop off or asleep), the relay tells the reader within about 2 s and
+  the read fails as `sin_respuesta` with the reason "la otra máquina no está conectada al relé". This needs a relay and
+  a reader from the same release; with an older relay the read waits until its time limit, as before.
+- `agent-memory remote status` shows, for each link, whether a connection is open now and when the owner last answered.
 - Every read and every rejection is logged on the owner, under **Remote access**.
 - **Revoke** or **turn access off** in the web UI. The next request from that device is rejected.
 

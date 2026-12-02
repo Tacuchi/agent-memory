@@ -9,8 +9,11 @@
  *   en esa dirección (Tailscale o la red local), sin relé. La lectora que canjeó una invitación directa
  *   (`<código>@<dirección>:<puerto>`) lee siempre por ahí; la que canjeó un código pelado, siempre por el relé.
  * - **Lectora**: canjea un código por una credencial (buzón propio y clave fijada de la dueña) y pide lecturas bajo
- *   demanda. Cada pedido es una sesión nueva (handshake, un pedido, una respuesta en un solo mensaje): revocar o
- *   vencer corta en el pedido siguiente, y una respuesta que no llega es `sin_respuesta`, nunca un vacío. Lo leído
+ *   demanda. La sesión cifrada (conexión + handshake) se reutiliza entre lecturas seguidas al mismo origen (spec 011):
+ *   cada pedido viaja con su contador y la dueña lo revalida, así que revocar o vencer corta en el pedido siguiente.
+ *   El relé cierra el par tras el tiempo sin uso (50 s; en modo directo, la dueña) y la lectura siguiente abre otro.
+ *   Si la sesión reutilizada se cierra antes de responder, se reintenta una vez por una conexión nueva. Una respuesta
+ *   que no llega es `sin_respuesta`, nunca un vacío; si la dueña no está en el relé, el relé lo dice en ~2 s. Lo leído
  *   no se guarda en ningún lado (P9).
  */
 import { randomBytes } from "node:crypto";
@@ -23,7 +26,7 @@ import { clausulaFiltros, type Alcance } from "../store/filters.js";
 import type { MemoryStore } from "../store/store.js";
 import { desdeFila, type FilaEntrada } from "../store/rows.js";
 import { vistaEntrada, vistaRelacion, vistaResultado, vistaRevision } from "../service/views.js";
-import { abrirComoIniciador, abrirComoRespondedor, cargarIdentidad, ErrorCanal, type Identidad, type MotivoRechazo, type Transporte } from "./canal.js";
+import { abrirComoIniciador, abrirComoRespondedor, cargarIdentidad, ErrorCanal, type Identidad, type MotivoRechazo, type Sesion, type Transporte } from "./canal.js";
 import { generarCodigo, leerCodigo } from "./codigo.js";
 import { DatosRemotos, huellaDe, INTENTOS_CODIGO, type Directo, type Dispositivo, type Enlace, type Pendiente } from "./datos.js";
 import {
@@ -41,10 +44,18 @@ import {
   type ServidorDirecto,
 } from "./directo.js";
 import { LimiteIntentos } from "./limite.js";
+import { CIERRE_DUENA_AUSENTE } from "./rele.js";
 import { conectarControl, conectarDirecto, conectarRele, ErrorRele, type CanalControl } from "./transporte.js";
 import { version } from "../version.js";
 
 const ESCUCHA_SIN_PLAZO_MS = 24 * 3600_000;
+/**
+ * Lo más que la dueña espera el pedido siguiente por una sesión abierta. Quien cierra una sesión sin uso es el relé
+ * (o el servidor directo) a los 50-60 s; esto es solo un resguardo.
+ */
+const ESPERA_PEDIDO_SIGUIENTE_MS = 15 * 60_000;
+/** Motivo de `sin_respuesta` cuando el relé avisa que la dueña no está en el buzón. */
+export const MOTIVO_DUENA_AUSENTE = "la otra máquina no está conectada al relé";
 const REVISAR_ESCUCHAS_MS = 60_000;
 /** Cada cuánto la PC repite su informe al relé (además de al conectar y ante un cambio). */
 export const INFORME_CADA_MS = 30_000;
@@ -151,6 +162,15 @@ interface Escucha {
   transporte: Transporte | null;
 }
 
+/** Una sesión de lectora abierta hacia un origen, lista para el pedido siguiente. */
+interface SesionLectora {
+  /** Buzón, clave de la dueña y camino: si el enlace cambia, la sesión no sirve. */
+  clave: string;
+  t: Transporte;
+  sesion: Sesion;
+  viva: boolean;
+}
+
 export class Remoto {
   readonly datos: DatosRemotos;
   private readonly identidad: Identidad;
@@ -161,6 +181,8 @@ export class Remoto {
   private readonly secretos = new Map<string, Buffer>();
   private readonly escuchas = new Map<string, Escucha>();
   private readonly enCurso = new Map<string, Promise<unknown>>();
+  /** Sesiones de lectora abiertas, una por origen. Solo en memoria. */
+  private readonly sesiones = new Map<string, SesionLectora>();
   /** Enlaces que no respondieron: hasta cuándo las búsquedas no los esperan. Solo en memoria. */
   private readonly omisiones = new Map<string, Omision>();
   private readonly revision: NodeJS.Timeout;
@@ -195,6 +217,7 @@ export class Remoto {
     this.cerrado = true;
     clearInterval(this.revision);
     for (const buzon of [...this.escuchas.keys()]) this.dejarDeEscuchar(buzon);
+    for (const [origen, s] of [...this.sesiones]) this.descartarSesion(origen, s);
     this.dejarControl();
     if (this.informeProgramado) clearTimeout(this.informeProgramado);
     void this.alinearDirecto();
@@ -218,7 +241,15 @@ export class Remoto {
       rele: rele ? { url: rele.url } : null,
       codigo: vigente ? { vence_en: vigente.venceEn, intentos_restantes: INTENTOS_CODIGO - vigente.intentos } : null,
       dispositivos: this.datos.dispositivos().map((d) => this.vistaDispositivo(d)),
-      enlaces: this.datos.enlaces().map((e) => ({ origen: e.origen, nombre: e.nombre, enlazado_en: e.creadoEn, vence_en: e.venceEn, usado_en: e.usadoEn, direccion: e.direccion })),
+      enlaces: this.datos.enlaces().map((e) => ({
+        origen: e.origen,
+        nombre: e.nombre,
+        enlazado_en: e.creadoEn,
+        vence_en: e.venceEn,
+        usado_en: e.usadoEn,
+        direccion: e.direccion,
+        conexion_viva: this.sesiones.get(e.origen)?.viva === true,
+      })),
       directo: this.estadoDirecto(),
       direcciones: this.direcciones(),
       ...this.conexiones(),
@@ -782,13 +813,20 @@ export class Remoto {
       return false;
     }
     try {
-      const pedido = await sesion.recibir(this.esperaMs * 5);
-      const respuesta = await this.atenderPedido(dispositivo as unknown as Dispositivo, pedido);
-      // El nombre de esta PC viaja en cada respuesta para que la lectora lo mantenga al día (plan 008, P1).
-      sesion.enviar({ ...(respuesta as object), nombre: this.datos.nombrePc() });
-      const ok = (respuesta as { ok?: unknown }).ok === true;
-      this.datos.sumarUso(ok ? { recibidas: 1, bytes: Buffer.byteLength(JSON.stringify(respuesta)) } : { rechazos: 1 });
-      this.informarPronto();
+      // Pedidos en fila por la misma sesión hasta que la lectora, el relé o el servidor directo la cierren (spec 011).
+      // Cada uno se revalida, se registra y suma uso como si llegara solo. Una lectora anterior cierra tras el primero.
+      for (let primero = true; ; primero = false) {
+        const pedido = await sesion.recibir(primero ? this.esperaMs * 5 : ESPERA_PEDIDO_SIGUIENTE_MS);
+        const respuesta = await this.atenderPedido(dispositivo as unknown as Dispositivo, pedido);
+        // El nombre de esta PC viaja en cada respuesta para que la lectora lo mantenga al día (plan 008, P1).
+        sesion.enviar({ ...(respuesta as object), nombre: this.datos.nombrePc() });
+        const ok = (respuesta as { ok?: unknown }).ok === true;
+        this.datos.sumarUso(ok ? { recibidas: 1, bytes: Buffer.byteLength(JSON.stringify(respuesta)) } : { rechazos: 1 });
+        this.informarPronto();
+        // Revocado o vencido: la lectora ya lo supo por la respuesta y la sesión termina aquí.
+        const codigo = (respuesta as { error?: { codigo?: unknown } }).error?.codigo;
+        if (codigo === "revocado" || codigo === "credencial_vencida") break;
+      }
     } catch {
       // la lectora se fue o el canal se cortó: nada que responder
     } finally {
@@ -943,7 +981,7 @@ export class Remoto {
   private async conectarLectora(rele: { url: string; clave: string }, buzon: string, limite: number): Promise<Transporte> {
     for (;;) {
       try {
-        return await conectarRele({ url: rele.url, clave: rele.clave, buzon, env: this.env, esperaMs: Math.max(100, limite - Date.now()), pc: this.huella });
+        return await conectarRele({ url: rele.url, clave: rele.clave, buzon, env: this.env, esperaMs: Math.max(100, limite - Date.now()), pc: this.huella, rol: "lectora" });
       } catch (error) {
         if (!(error instanceof ErrorRele && error.codigo === "buzon_ocupado") || Date.now() + 50 >= limite) throw error;
         await new Promise((ok) => setTimeout(ok, 50));
@@ -1062,43 +1100,90 @@ export class Remoto {
     if (enlace.direccion && !destino) throw new ErrorEnlace("sin_respuesta", enlace.origen, "dirección del enlace ilegible");
     const rele = destino ? null : this.datos.rele();
     if (!destino && !rele) throw new ErrorEnlace("sin_respuesta", enlace.origen, "sin relé configurado");
-    let t: Transporte | null = null;
+    const clave = `${enlace.buzon}|${enlace.claveDuena}|${destino ? (enlace.direccion as string) : (rele as { url: string }).url}`;
+    const limite = Date.now() + this.esperaMs;
+    const resta = (): number => Math.max(100, limite - Date.now());
     let reloj: NodeJS.Timeout | undefined;
     // El paso en curso va en el motivo: un plazo vencido al conectar no se arregla igual que uno esperando la respuesta.
     let paso = "al conectar";
     const plazoVencido = (): string => `plazo de ${this.esperaMs} ms vencido ${paso}`;
+    /** El transporte del intento en curso: su código de cierre dice si el relé avisó que la dueña no está. */
+    let enUso: Transporte | null = null;
+    let abierta: SesionLectora | null = null;
+    let abandonado = false;
     const vencido = new Promise<never>((_, mal) => {
       reloj = setTimeout(() => mal(new ErrorEnlace("sin_respuesta", enlace.origen, plazoVencido())), this.esperaMs);
     });
-    const trabajo = (async () => {
-      t = destino
-        ? await conectarDirecto({ ...destino, buzon: enlace.buzon, esperaMs: this.esperaMs })
-        : await this.conectarLectora(rele as { url: string; clave: string }, enlace.buzon, Date.now() + this.esperaMs);
-      paso = "en el saludo con la dueña";
-      const sesion = await abrirComoIniciador(t, { yo: this.identidad, otro: enlace.claveDuena, esperaMs: this.esperaMs });
+    const idaYVuelta = async (s: SesionLectora): Promise<unknown> => {
+      enUso = s.t;
+      abierta = s;
       paso = "esperando la respuesta";
       // Solo una dueña ≥ 0.4 (que ya dijo su nombre) acepta el campo `nombre` en el pedido (plan 008, P1).
-      sesion.enviar(enlace.nombre ? { op, datos, nombre: this.datos.nombrePc() } : { op, datos });
-      const respuesta = await sesion.recibir(this.esperaMs);
-      sesion.cerrar();
-      return respuesta;
+      s.sesion.enviar(enlace.nombre ? { op, datos, nombre: this.datos.nombrePc() } : { op, datos });
+      return s.sesion.recibir(resta());
+    };
+    const trabajo = (async () => {
+      const guardada = this.sesiones.get(enlace.origen);
+      if (guardada && guardada.viva && guardada.clave === clave) {
+        try {
+          return await idaYVuelta(guardada);
+        } catch (error) {
+          // Se cerró antes de responder (el relé la cerró por tiempo sin uso, la dueña se fue o era de una dueña que
+          // cierra tras cada respuesta): una conexión nueva, una sola vez, dentro del mismo plazo.
+          if (!(error instanceof ErrorCanal && error.codigo === "cerrado") || abandonado) throw error;
+          this.descartarSesion(enlace.origen, guardada);
+        }
+      } else if (guardada) this.descartarSesion(enlace.origen, guardada);
+      paso = "al conectar";
+      const t = destino
+        ? await conectarDirecto({ ...destino, buzon: enlace.buzon, esperaMs: resta() })
+        : await this.conectarLectora(rele as { url: string; clave: string }, enlace.buzon, limite);
+      enUso = t;
+      if (abandonado) {
+        t.cerrar();
+        throw new ErrorCanal("tiempo");
+      }
+      paso = "en el saludo con la dueña";
+      let sesion: Sesion;
+      try {
+        sesion = await abrirComoIniciador(t, { yo: this.identidad, otro: enlace.claveDuena, esperaMs: resta() });
+      } catch (error) {
+        t.cerrar();
+        throw error;
+      }
+      const nueva: SesionLectora = { clave, t, sesion, viva: true };
+      t.alCerrar(() => {
+        nueva.viva = false;
+        if (this.sesiones.get(enlace.origen) === nueva) this.sesiones.delete(enlace.origen);
+      });
+      if (abandonado || this.cerrado) {
+        sesion.cerrar();
+        throw new ErrorCanal("tiempo");
+      }
+      if (nueva.viva) this.sesiones.set(enlace.origen, nueva);
+      return idaYVuelta(nueva);
     })();
+    let bien = false;
     try {
       const r = (await Promise.race([trabajo, vencido])) as { ok?: unknown; datos?: unknown; nombre?: unknown; error?: { codigo?: unknown } } | null;
       const nombreDuena = nombreValido(r?.nombre);
       if (nombreDuena) this.datos.fijarNombreEnlace(enlace.origen, nombreDuena);
       if (r && r.ok === true && typeof r.datos === "object" && r.datos !== null) {
+        bien = true;
         this.datos.sumarUso({ hechas: 1, bytes: Buffer.byteLength(JSON.stringify(r.datos)) });
         this.datos.marcarUsoEnlace(enlace.origen);
         this.informarPronto();
         return marcarExterno(r.datos as Record<string, unknown>, enlace.origen);
       }
       const codigo = typeof r?.error?.codigo === "string" ? r.error.codigo : "error_remoto";
+      // Una entrada que no está o una operación no permitida dejan la sesión en uso; un rechazo de acceso la termina.
+      if (codigo === "no_encontrada" || codigo === "operacion_no_permitida") bien = true;
       if (codigo === "revocado" || codigo === "credencial_vencida") throw new ErrorEnlace("rechazado", enlace.origen, codigo);
       if (codigo === "no_encontrada") throw new ReglaError("no_encontrada", `no existe esa entrada en «${enlace.origen}» o no está compartida`);
       if (codigo === "operacion_no_permitida") throw new ReglaError("operacion_no_permitida", "el enlace es de solo lectura");
       throw new ErrorEnlace("rechazado", enlace.origen, "error_remoto");
     } catch (error) {
+      abandonado = true;
       if (error instanceof ReglaError) throw error;
       if (error instanceof ErrorCanal && error.codigo === "rechazado") throw new ErrorEnlace("rechazado", enlace.origen, error.motivo ?? null);
       if (error instanceof ErrorCanal && error.codigo === "version_incompatible") throw new ErrorEnlace("version_incompatible", enlace.origen, null);
@@ -1106,14 +1191,27 @@ export class Remoto {
       // Los mensajes de ErrorRele y los códigos del canal son texto de esta instalación, nunca de la otra punta.
       if (error instanceof ErrorRele) throw new ErrorEnlace("sin_respuesta", enlace.origen, error.message);
       if (error instanceof ErrorCanal && error.codigo === "tiempo") throw new ErrorEnlace("sin_respuesta", enlace.origen, plazoVencido());
-      if (error instanceof ErrorCanal && error.codigo === "cerrado") throw new ErrorEnlace("sin_respuesta", enlace.origen, `la conexión se cerró ${paso}`);
+      if (error instanceof ErrorCanal && error.codigo === "cerrado") {
+        // El relé (spec 011) cierra con 4004 a una lectora que sigue sola en el buzón tras el margen de gracia.
+        const ausente = (enUso as Transporte | null)?.cierre?.()?.codigo === CIERRE_DUENA_AUSENTE;
+        throw new ErrorEnlace("sin_respuesta", enlace.origen, ausente ? MOTIVO_DUENA_AUSENTE : `la conexión se cerró ${paso}`);
+      }
       if (error instanceof ErrorCanal) throw new ErrorEnlace("sin_respuesta", enlace.origen, `fallo del canal: ${error.codigo}`);
       throw new ErrorEnlace("sin_respuesta", enlace.origen, null);
     } finally {
       clearTimeout(reloj);
       trabajo.catch(() => undefined);
-      (t as Transporte | null)?.cerrar();
+      // Un plazo vencido, una respuesta ilegible o un rechazo de acceso descartan la sesión: una respuesta tardía
+      // desordenaría el contador del canal. El resto la deja abierta para el pedido siguiente.
+      if (!bien && abierta) this.descartarSesion(enlace.origen, abierta);
     }
+  }
+
+  /** Cierra una sesión de lectora y la saca de las guardadas si todavía es la de ese origen. */
+  private descartarSesion(origen: string, s: SesionLectora): void {
+    s.viva = false;
+    if (this.sesiones.get(origen) === s) this.sesiones.delete(origen);
+    s.sesion.cerrar();
   }
 }
 

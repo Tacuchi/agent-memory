@@ -259,7 +259,8 @@ export class EstadoRele {
 
   // ── Vista para el panel ──────────────────────────────────────────────────────
 
-  vista(version: string, tope: number) {
+  /** `sinUsoParS`: tiempo sin uso del par vigente en el relé (50 s por defecto). */
+  vista(version: string, tope: number, sinUsoParS = 50) {
     const ahora = this.ahora();
     const iso = (t: number) => new Date(t).toISOString();
     const conexionesDe = (filtro: (c: Conexion) => boolean) =>
@@ -321,7 +322,7 @@ export class EstadoRele {
         return { tipo: k.startsWith("pc:") ? ("pc" as const) : ("ip" as const), valor: k.slice(3), hasta: hasta === null ? null : iso(hasta) };
       });
     return {
-      rele: { version, encendido_desde: iso(this.encendido), conexiones: this.conexiones.size, tope },
+      rele: { version, encendido_desde: iso(this.encendido), conexiones: this.conexiones.size, tope, sin_uso_par_s: sinUsoParS },
       pcs: pcs.sort((a, b) => Number(b.en_linea) - Number(a.en_linea) || a.nombre.localeCompare(b.nombre)),
       desconocidas,
       bloqueos,

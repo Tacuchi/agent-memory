@@ -5,8 +5,11 @@
  *   La clave se compara en tiempo constante y antes del upgrade a WebSocket.
  * - `/buzon/<id>` junta como máximo dos extremos y reenvía al otro los mensajes binarios tal cual: no los lee, no los
  *   guarda y no registra nada de su contenido. Lo que llega antes de que esté el otro se encola con tope.
- * - Tope de tamaño por mensaje y cierre por inactividad. Cuando un extremo se va, se cierra el otro: cada par es
- *   una sesión.
+ * - Tope de tamaño por mensaje y cierre por inactividad: un extremo solo se cierra a los 60 s sin tráfico; un par, al
+ *   tiempo sin uso (50 s por defecto, `AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS`). Por un par viajan varios pedidos
+ *   seguidos (spec 011). Cuando un extremo se va, se cierra el otro: cada par es una sesión.
+ * - Una lectora que se presenta con `x-agent-memory-rol: lectora` y sigue sola en el buzón tras el margen de gracia
+ *   (2 s) se cierra con el código 4004 `duena_ausente`: la otra máquina no está conectada. Sin la cabecera, espera.
  * - Límite propio de intentos: las peticiones que traen una clave cuentan por IP; tras varias equivocadas, esa IP
  *   recibe 429 un rato, aunque traiga la buena. Las que no traen clave (monitores, chequeos de salud) siguen en 401 y
  *   no cuentan. La IP sale de la cabecera que fija el proxy de delante (`cabeceraIp`), o del socket.
@@ -30,6 +33,17 @@ import { DURACIONES, EstadoRele } from "./rele-estado.js";
 
 export const TOPE_MENSAJE_POR_DEFECTO = 1024 * 1024;
 export const INACTIVIDAD_POR_DEFECTO_MS = 60_000;
+/** Tiempo sin uso de un par emparejado (spec 011): por debajo del corte de Cloudflare a los 100 s sin tráfico. */
+export const SIN_USO_PAR_POR_DEFECTO_MS = 50_000;
+export const SIN_USO_PAR_MIN_S = 10;
+export const SIN_USO_PAR_MAX_S = 600;
+/** Margen para que la dueña vuelva a entrar al buzón antes de avisar que no está. */
+export const GRACIA_DUENA_MS = 2000;
+/** Cabecera con la que un extremo dice su papel; solo «lectora» cambia algo (el aviso de ausencia). */
+export const CABECERA_ROL = "x-agent-memory-rol";
+/** Código y motivo de cierre del WebSocket cuando la dueña no está en el buzón. */
+export const CIERRE_DUENA_AUSENTE = 4004;
+export const MOTIVO_DUENA_AUSENTE = "duena_ausente";
 const TOPE_COLA = 16;
 /** Tope de conexiones abiertas del relé (para una persona con pocos dispositivos sobra). */
 const TOPE_CONEXIONES = 256;
@@ -49,6 +63,10 @@ export interface OpcionesRele {
   host?: string;
   topeMensaje?: number;
   inactividadMs?: number;
+  /** Tiempo sin uso de un par emparejado; por defecto 50 s. */
+  sinUsoParMs?: number;
+  /** Margen antes de avisar a una lectora sola que la dueña no está (las pruebas lo acortan). */
+  graciaDuenaMs?: number;
   /** Cloudflare Access para el panel; sin esto, `/dashboard` responde 404. */
   acceso?: OpcionesAcceso;
   /** Carpeta con los estáticos del panel; por defecto `dist/panel` del paquete. */
@@ -109,6 +127,8 @@ interface Extremo {
   ws: WebSocket;
   cola: Buffer[];
   reloj: NodeJS.Timeout | null;
+  gracia: NodeJS.Timeout | null;
+  reiniciarReloj: () => void;
 }
 
 export async function crearRele(op: OpcionesRele): Promise<Rele> {
@@ -116,6 +136,8 @@ export async function crearRele(op: OpcionesRele): Promise<Rele> {
   const huella = sha(op.clave);
   const topeMensaje = op.topeMensaje ?? TOPE_MENSAJE_POR_DEFECTO;
   const inactividadMs = op.inactividadMs ?? INACTIVIDAD_POR_DEFECTO_MS;
+  const sinUsoParMs = op.sinUsoParMs ?? SIN_USO_PAR_POR_DEFECTO_MS;
+  const graciaDuenaMs = op.graciaDuenaMs ?? GRACIA_DUENA_MS;
   const buzones = new Map<string, Extremo[]>();
   let aceptadas = 0;
   const wss = new WebSocketServer({ noServer: true, maxPayload: topeMensaje, perMessageDeflate: false });
@@ -166,7 +188,7 @@ export async function crearRele(op: OpcionesRele): Promise<Rele> {
     if (!verificador) return void res.writeHead(404, { "content-length": "0" }).end();
     const sesion = await verificador.verificar(req.headers[CABECERA_ACCESS] as string | undefined);
     if (!sesion) return void res.writeHead(401, { "content-length": "0" }).end();
-    if (ruta === "/dashboard/api/estado" && req.method === "GET") return json(res, 200, estado.vista(version, TOPE_CONEXIONES));
+    if (ruta === "/dashboard/api/estado" && req.method === "GET") return json(res, 200, estado.vista(version, TOPE_CONEXIONES, Math.round(sinUsoParMs / 1000)));
     if (ruta === "/dashboard/api/accion" && req.method === "POST") {
       const host = req.headers.host ?? "";
       const origen = req.headers.origin;
@@ -237,25 +259,44 @@ export async function crearRele(op: OpcionesRele): Promise<Rele> {
     if (!id) return rechazar(socket, 404, "Not Found");
     const lista = buzones.get(id) ?? [];
     if (lista.length >= 2) return rechazar(socket, 409, "Conflict");
+    const lectora = req.headers[CABECERA_ROL] === "lectora";
     wss.handleUpgrade(req, socket, cabeza, (ws) => {
       aceptadas++;
-      const yo: Extremo = { ws, cola: [], reloj: null };
+      const emparejado = (): boolean => lista.length === 2 && lista.includes(yo);
+      const yo: Extremo = {
+        ws,
+        cola: [],
+        reloj: null,
+        gracia: null,
+        // Solo: inactividad general. Emparejado: tiempo sin uso del par.
+        reiniciarReloj: () => {
+          if (yo.reloj) clearTimeout(yo.reloj);
+          yo.reloj = setTimeout(() => ws.close(1000, "inactivo"), emparejado() ? sinUsoParMs : inactividadMs);
+        },
+      };
       lista.push(yo);
       buzones.set(id, lista);
-      estado.abrirConexion(ws, { pc, ip, buzon: id, par: () => lista.length === 2 && lista.includes(yo) });
+      estado.abrirConexion(ws, { pc, ip, buzon: id, par: emparejado });
       const otro = (): Extremo | undefined => lista.find((e) => e !== yo);
-      const reiniciarReloj = (): void => {
-        if (yo.reloj) clearTimeout(yo.reloj);
-        yo.reloj = setTimeout(() => ws.close(1000, "inactivo"), inactividadMs);
-      };
-      reiniciarReloj();
-      // Al llegar el segundo, recibe lo que el primero mandó mientras estaba solo.
+      yo.reiniciarReloj();
       const primero = otro();
-      if (primero) for (const datos of primero.cola.splice(0)) ws.send(datos);
+      if (primero) {
+        // Al emparejarse, los dos relojes pasan al tiempo del par, y el primero deja de esperar a la dueña.
+        if (primero.gracia) clearTimeout(primero.gracia);
+        primero.gracia = null;
+        primero.reiniciarReloj();
+        // Recibe lo que el primero mandó mientras estaba solo.
+        for (const datos of primero.cola.splice(0)) ws.send(datos);
+      } else if (lectora) {
+        yo.gracia = setTimeout(() => {
+          yo.gracia = null;
+          if (lista.length === 1 && lista.includes(yo)) ws.close(CIERRE_DUENA_AUSENTE, MOTIVO_DUENA_AUSENTE);
+        }, graciaDuenaMs);
+      }
       ws.on("message", (datos, binario) => {
         if (!lista.includes(yo)) return;
         if (!binario) return ws.close(1003, "solo binario");
-        reiniciarReloj();
+        yo.reiniciarReloj();
         const marco = Buffer.isBuffer(datos) ? datos : Array.isArray(datos) ? Buffer.concat(datos) : Buffer.from(datos);
         estado.trafico(ws, marco.length);
         const destino = otro();
@@ -268,6 +309,7 @@ export async function crearRele(op: OpcionesRele): Promise<Rele> {
       ws.on("close", () => {
         estado.cerrarConexion(ws);
         if (yo.reloj) clearTimeout(yo.reloj);
+        if (yo.gracia) clearTimeout(yo.gracia);
         // El par termina entero y en el acto: el otro sale del buzón ya, para que un recién llegado no se empareje
         // con un extremo que se está cerrando.
         const companero = otro();
@@ -278,6 +320,7 @@ export async function crearRele(op: OpcionesRele): Promise<Rele> {
         if (lista.length === 0 && buzones.get(id) === lista) buzones.delete(id);
         if (companero) {
           if (companero.reloj) clearTimeout(companero.reloj);
+          if (companero.gracia) clearTimeout(companero.gracia);
           companero.ws.close(1000, "el otro extremo se fue");
         }
       });
@@ -321,6 +364,22 @@ function ipDesde(req: IncomingMessage, cabecera: string | null): string | null {
     if (ultima && /^[0-9a-fA-F.:]{2,45}$/.test(ultima)) return ultima;
   }
   return req.socket.remoteAddress ?? null;
+}
+
+/**
+ * El tiempo sin uso del par pedido por entorno (`AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS`), en milisegundos; `undefined`
+ * si no viene. Un valor que no es un entero entre 10 y 600 detiene el arranque.
+ */
+export function leerSinUsoPar(valor: string | undefined): number | undefined {
+  const limpio = valor?.trim();
+  if (!limpio) return undefined;
+  const n = Number(limpio);
+  if (!/^\d+$/.test(limpio) || n < SIN_USO_PAR_MIN_S || n > SIN_USO_PAR_MAX_S) {
+    throw new Error(
+      `AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS es un entero de segundos entre ${SIN_USO_PAR_MIN_S} y ${SIN_USO_PAR_MAX_S}; llegó «${limpio.slice(0, 32)}»`,
+    );
+  }
+  return n * 1000;
 }
 
 /** La cabecera de IP pedida por entorno o argumento: un nombre, o «ninguna» para usar el socket. */

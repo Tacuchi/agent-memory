@@ -155,6 +155,12 @@ export function App({ api, ahora = Date.now, intervaloMs = 10_000, ticMs = 1000 
           <span className="resumen">
             {plural(estado.pcs.filter((p) => p.en_linea).length, "PC en línea", "PCs en línea")} ·{" "}
             {plural(estado.rele.conexiones, "conexión", "conexiones")} · {plural(estado.desconocidas.length, "aviso", "avisos")}
+            {estado.rele.sin_uso_par_s !== undefined && (
+              <span title="Tiempo sin uso tras el que el relé cierra una conexión entre dos PCs. Se cambia con AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS en el entorno del relé.">
+                {" "}
+                · cierre sin uso a los {estado.rele.sin_uso_par_s} s
+              </span>
+            )}
           </span>
         )}
         <span className="empuje" />

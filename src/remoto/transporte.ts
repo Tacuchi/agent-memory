@@ -8,7 +8,7 @@ import type { Socket } from "node:net";
 import { connect as conectarTls } from "node:tls";
 import { WebSocket } from "ws";
 import type { Transporte } from "./canal.js";
-import { TOPE_MENSAJE_POR_DEFECTO } from "./rele.js";
+import { CABECERA_ROL, TOPE_MENSAJE_POR_DEFECTO } from "./rele.js";
 
 const ESPERA_CONEXION_MS = 10_000;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -28,6 +28,8 @@ export interface OpcionesConexion {
   url: string;
   clave: string;
   buzon: string;
+  /** Papel ante el relé: una «lectora» recibe el aviso de dueña ausente (spec 011); sin papel, espera como siempre. */
+  rol?: "lectora";
   /** Proxy explícito; si falta, se toma de `HTTPS_PROXY`/`https_proxy`. `null` lo desactiva. */
   proxy?: string | null;
   env?: NodeJS.ProcessEnv;
@@ -154,6 +156,7 @@ async function abrirWs(base: URL, ruta: string, op: Omit<OpcionesConexion, "buzo
   const socket = proxy ? await tunel(proxy, destino, espera) : null;
   const headers: Record<string, string> = { authorization: `Bearer ${op.clave}` };
   if (op.pc && HUELLA_PC.test(op.pc)) headers[CABECERA_PC] = op.pc;
+  if (op.rol) headers[CABECERA_ROL] = op.rol;
   return new WebSocket(destino.toString(), {
     headers,
     maxPayload: TOPE_MENSAJE_POR_DEFECTO,
@@ -185,6 +188,7 @@ export function transporteDe(ws: WebSocket): Transporte {
   const TOPE_PREVIOS = 64;
   let receptor: ((datos: Buffer) => void) | null = null;
   let cerrado = false;
+  let cierre: { codigo: number; motivo: string } | null = null;
   const alCerrar: (() => void)[] = [];
   ws.on("message", (datos) => {
     const marco = Buffer.isBuffer(datos) ? datos : Array.isArray(datos) ? Buffer.concat(datos) : Buffer.from(datos);
@@ -192,8 +196,9 @@ export function transporteDe(ws: WebSocket): Transporte {
     else if (previos.length < TOPE_PREVIOS) previos.push(marco);
     else ws.terminate();
   });
-  ws.on("close", () => {
+  ws.on("close", (codigo: number, motivo: Buffer) => {
     cerrado = true;
+    cierre = { codigo, motivo: motivo.toString("utf8") };
     for (const fn of alCerrar.splice(0)) fn();
   });
   return {
@@ -209,6 +214,7 @@ export function transporteDe(ws: WebSocket): Transporte {
       else alCerrar.push(fn);
     },
     cerrar: () => ws.close(1000),
+    cierre: () => cierre,
   };
 }
 

@@ -16,7 +16,7 @@ export function estadoDeMuestra(ahora: number): Estado {
   const semana = (cifras: number[]) =>
     cifras.map((recibidas, i) => ({ dia: dia(6 - i), recibidas, hechas: Math.round(recibidas / 3), bytes: recibidas * 48_000, rechazos: i === 4 ? 1 : 0 }));
   return {
-    rele: { version: "0.3.0", encendido_desde: antes(3 * 86_400), conexiones: 3, tope: 64 },
+    rele: { version: "0.3.0", encendido_desde: antes(3 * 86_400), conexiones: 3, tope: 64, sin_uso_par_s: 50 },
     pcs: [
       {
         huella: HUELLA_MAC,

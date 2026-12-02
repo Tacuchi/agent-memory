@@ -46,4 +46,21 @@ describe("remote direct", () => {
     expect(texto).toContain("  - casa: directo a 100.64.0.9:47822, vence 2026-12-17");
     expect(texto).toContain("  - trabajo: por relé, vence 2026-12-17");
   });
+
+  it("remote status dice por enlace si hay conexión viva y cuándo respondió por última vez (spec 011, AC-08)", () => {
+    const base = { interruptor: false, rele: null, directo: { direccion: null, puerto: 47822, estado: "apagado" as const, motivo: null }, escuchando: 0, codigo_vigente: false, dispositivos: [] };
+    const texto = formatearEstadoRemoto({
+      ...base,
+      enlaces: [
+        { origen: "laptop", vence_en: "2026-12-17T00:00:00.000Z", direccion: null, conexion_viva: true, usado_en: "2026-12-02T14:03:27.000Z" },
+        { origen: "casa", vence_en: "2026-12-17T00:00:00.000Z", direccion: null, conexion_viva: false, usado_en: "2026-12-01T09:00:00.000Z" },
+        { origen: "nueva", vence_en: "2026-12-17T00:00:00.000Z", direccion: null, conexion_viva: false, usado_en: null },
+      ],
+    });
+    expect(texto).toContain("  - laptop: por relé, vence 2026-12-17; conexión viva, última respuesta 2026-12-02 14:03 UTC");
+    expect(texto).toContain("  - casa: por relé, vence 2026-12-17; sin conexión, última respuesta 2026-12-01 09:00 UTC");
+    expect(texto).toContain("  - nueva: por relé, vence 2026-12-17; sin conexión, última respuesta nunca");
+    // Un servicio anterior no manda estos campos: la línea queda como antes.
+    expect(formatearEstadoRemoto({ ...base, enlaces: [{ origen: "vieja", vence_en: "2026-12-17T00:00:00.000Z", direccion: null }] })).toContain("  - vieja: por relé, vence 2026-12-17\n".trimEnd());
+  });
 });

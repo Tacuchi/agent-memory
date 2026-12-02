@@ -6,7 +6,7 @@ import { connect, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { abrirComoIniciador, abrirComoRespondedor, cargarIdentidad, generarIdentidad } from "../../src/remoto/canal.js";
-import { crearRele, leerCabeceraIp, leerClaveRele, type Rele } from "../../src/remoto/rele.js";
+import { CIERRE_DUENA_AUSENTE, crearRele, leerCabeceraIp, leerClaveRele, leerSinUsoPar, MOTIVO_DUENA_AUSENTE, type OpcionesRele, type Rele } from "../../src/remoto/rele.js";
 import { conectarRele, ErrorRele, proxyPara } from "../../src/remoto/transporte.js";
 import { CLI, puertoLibre } from "../helpers/servicio.js";
 import { dirTemporal } from "../helpers/temp.js";
@@ -19,7 +19,7 @@ afterEach(async () => {
   for (const a of abiertos.splice(0).reverse()) await a.cerrar();
 });
 
-async function rele(op: { inactividadMs?: number } = {}): Promise<Rele> {
+async function rele(op: Partial<Omit<OpcionesRele, "clave">> = {}): Promise<Rele> {
   const r = await crearRele({ clave: CLAVE, ...op });
   abiertos.push(r);
   return r;
@@ -222,6 +222,98 @@ async function esperar(condicion: () => boolean, tope = 5000): Promise<void> {
     await new Promise((ok) => setTimeout(ok, 20));
   }
 }
+
+describe("tiempo sin uso del par y aviso de dueña ausente (spec 011)", () => {
+  function cerradoDe(t: { alCerrar(fn: () => void): void }): { cerrado: boolean; en: number } {
+    const estado = { cerrado: false, en: 0 };
+    t.alCerrar(() => {
+      estado.cerrado = true;
+      estado.en = Date.now();
+    });
+    return estado;
+  }
+
+  it("un par sin tráfico se cierra al tiempo sin uso en los dos extremos; un extremo solo sigue con la inactividad general (AC-02)", async () => {
+    const r = await rele({ inactividadMs: 1500, sinUsoParMs: 200 });
+    const b = buzon();
+    const uno = await conectarRele({ url: r.url, clave: CLAVE, buzon: b });
+    const cUno = cerradoDe(uno);
+    // Solo, 400 ms después sigue abierto (su reloj es el de 1500 ms).
+    await new Promise((ok) => setTimeout(ok, 400));
+    expect(cUno.cerrado).toBe(false);
+    const inicio = Date.now();
+    const dos = await conectarRele({ url: r.url, clave: CLAVE, buzon: b });
+    const cDos = cerradoDe(dos);
+    await esperar(() => cUno.cerrado && cDos.cerrado);
+    // Al emparejarse, el reloj del primero pasó al tiempo del par.
+    expect(cUno.en - inicio).toBeLessThan(1000);
+    expect(r.extremos(b)).toBe(0);
+  });
+
+  it("AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS: entero de 10 a 600; ausente, por defecto; otra cosa se rechaza (AC-03)", () => {
+    expect(leerSinUsoPar(undefined)).toBeUndefined();
+    expect(leerSinUsoPar("  ")).toBeUndefined();
+    expect(leerSinUsoPar("30")).toBe(30_000);
+    expect(leerSinUsoPar("10")).toBe(10_000);
+    expect(leerSinUsoPar("600")).toBe(600_000);
+    for (const malo of ["9", "601", "abc", "1.5", "-20", "30s"]) expect(() => leerSinUsoPar(malo), malo).toThrow(/entero de segundos entre 10 y 600/);
+  });
+
+  it("agent-memory relay no arranca con la variable inválida y dice el valor vigente al arrancar (AC-03)", async () => {
+    const malo = await correr(["relay", "--puerto", "0"], { AGENT_MEMORY_RELAY_KEY: CLAVE, AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS: "5" });
+    expect(malo.codigo).toBe(1);
+    expect(malo.err).toMatch(/AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS es un entero de segundos entre 10 y 600; llegó «5»/);
+
+    for (const [env, linea] of [
+      [{ AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS: "30" }, "cierre sin uso de un par: 30 s\n"],
+      [{}, "cierre sin uso de un par: 50 s (por defecto"],
+    ] as const) {
+      const puerto = await puertoLibre();
+      const hijo = spawn(process.execPath, [CLI, "relay", "--puerto", String(puerto)], {
+        env: { PATH: process.env.PATH, AGENT_MEMORY_RELAY_KEY: CLAVE, ...env },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      let err = "";
+      hijo.stderr.on("data", (d: Buffer) => {
+        err += d.toString();
+      });
+      try {
+        await esperar(() => err.includes("cierre sin uso"));
+        expect(err).toContain(linea);
+      } finally {
+        await new Promise<void>((ok) => {
+          hijo.once("exit", () => ok());
+          hijo.kill("SIGTERM");
+        });
+      }
+    }
+  });
+
+  it("una lectora sola tras el margen se cierra con 4004 duena_ausente; sin la cabecera de rol, espera (AC-07, AC-09)", async () => {
+    const r = await rele({ graciaDuenaMs: 150 });
+    const lectora = await conectarRele({ url: r.url, clave: CLAVE, buzon: buzon(), rol: "lectora" });
+    const vieja = await conectarRele({ url: r.url, clave: CLAVE, buzon: buzon() });
+    abiertos.push({ cerrar: () => vieja.cerrar() });
+    const cLectora = cerradoDe(lectora);
+    const cVieja = cerradoDe(vieja);
+    await esperar(() => cLectora.cerrado);
+    expect(lectora.cierre?.()).toEqual({ codigo: CIERRE_DUENA_AUSENTE, motivo: MOTIVO_DUENA_AUSENTE });
+    await new Promise((ok) => setTimeout(ok, 200));
+    expect(cVieja.cerrado).toBe(false);
+  });
+
+  it("una dueña que entra dentro del margen empareja a la lectora y no hay aviso (AC-07)", async () => {
+    const r = await rele({ graciaDuenaMs: 300 });
+    const b = buzon();
+    const lectora = await conectarRele({ url: r.url, clave: CLAVE, buzon: b, rol: "lectora" });
+    const duena = await conectarRele({ url: r.url, clave: CLAVE, buzon: b });
+    abiertos.push({ cerrar: () => lectora.cerrar() }, { cerrar: () => duena.cerrar() });
+    const c = cerradoDe(lectora);
+    await new Promise((ok) => setTimeout(ok, 500));
+    expect(c.cerrado).toBe(false);
+    expect(r.extremos(b)).toBe(2);
+  });
+});
 
 describe("límite de intentos del relé", () => {
   const MALA = "Bearer clave-mala-clave-mala-clave-mala";

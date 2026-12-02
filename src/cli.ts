@@ -19,7 +19,7 @@ import { arrancarSeparado, borrarPid, detener, escribirPid, leerPid, salud } fro
 import { purgar } from "./purge/purge.js";
 import { leerDestino } from "./remoto/directo.js";
 import { formatearDirecto, formatearEstadoRemoto, type EstadoEnlaceCli } from "./remoto/estado-cli.js";
-import { CABECERA_IP_POR_DEFECTO, crearRele, leerCabeceraIp, leerClaveRele } from "./remoto/rele.js";
+import { CABECERA_IP_POR_DEFECTO, crearRele, leerCabeceraIp, leerClaveRele, leerSinUsoPar, SIN_USO_PAR_POR_DEFECTO_MS } from "./remoto/rele.js";
 import { MemoryStore } from "./store/store.js";
 import { version } from "./version.js";
 
@@ -75,6 +75,7 @@ enlace remoto (solo lectura entre dos instalaciones, directo por Tailscale o la 
                             la clave sale de AGENT_MEMORY_RELAY_KEY o de un archivo 0600, nunca de un argumento;
                             la IP del cliente, de la cabecera que fija el proxy de delante (cf-connecting-ip por
                             defecto, o AGENT_MEMORY_RELAY_IP_HEADER); limita los intentos con clave equivocada por IP
+                            cierra un par sin uso a los 50 s, o a AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS (10 a 600)
 
   --version                 muestra la versión
 
@@ -235,9 +236,11 @@ async function relay(args: string[]): Promise<number> {
   if (!Number.isInteger(puerto) || puerto < 0 || puerto > 65535) return uso(`puerto inválido: ${String(values.puerto)}`);
   let clave: string;
   let cabeceraIp: string | null | undefined;
+  let sinUsoParMs: number | undefined;
   try {
     clave = leerClaveRele(process.env, values["clave-archivo"] as string | undefined);
     cabeceraIp = leerCabeceraIp((values["cabecera-ip"] as string | undefined) ?? process.env.AGENT_MEMORY_RELAY_IP_HEADER);
+    sinUsoParMs = leerSinUsoPar(process.env.AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS);
   } catch (error) {
     process.stderr.write(`${(error as Error).message}\n`);
     return 1;
@@ -252,9 +255,18 @@ async function relay(args: string[]): Promise<number> {
     process.stderr.write("el panel necesita las dos variables: AGENT_MEMORY_RELAY_ACCESS_TEAM y AGENT_MEMORY_RELAY_ACCESS_AUD\n");
     return 1;
   }
-  const rele = await crearRele({ clave, puerto, host, ...(cabeceraIp !== undefined ? { cabeceraIp } : {}), ...(equipo && aud ? { acceso: { equipo, aud } } : {}) });
+  const rele = await crearRele({
+    clave,
+    puerto,
+    host,
+    ...(cabeceraIp !== undefined ? { cabeceraIp } : {}),
+    ...(sinUsoParMs !== undefined ? { sinUsoParMs } : {}),
+    ...(equipo && aud ? { acceso: { equipo, aud } } : {}),
+  });
   process.stderr.write(`agent-memory relay ${version()} escuchando en ${rele.url.replace(/^ws/, "http")}\n`);
   process.stderr.write(`IP del cliente: ${cabeceraIp === null ? "la del socket" : `cabecera ${cabeceraIp ?? CABECERA_IP_POR_DEFECTO}`}\n`);
+  const sinUsoS = (sinUsoParMs ?? SIN_USO_PAR_POR_DEFECTO_MS) / 1000;
+  process.stderr.write(`cierre sin uso de un par: ${sinUsoS} s${sinUsoParMs === undefined ? " (por defecto; AGENT_MEMORY_RELAY_PAIR_IDLE_SECONDS lo cambia)" : ""}\n`);
   process.stderr.write(equipo ? `panel en /dashboard detrás de Cloudflare Access (equipo ${equipo})\n` : "panel apagado: faltan AGENT_MEMORY_RELAY_ACCESS_TEAM y AGENT_MEMORY_RELAY_ACCESS_AUD\n");
   await new Promise<void>((resolve) => {
     process.once("SIGINT", () => resolve());

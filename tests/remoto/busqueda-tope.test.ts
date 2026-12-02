@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { crearRele } from "../../src/remoto/rele.js";
 import { OMISION_INICIAL_MS } from "../../src/remoto/remoto.js";
-import { enlazar, instalacion, releLocal, type Instalacion } from "./instalaciones.js";
+import { CLAVE_RELE, enlazar, instalacion, type Instalacion } from "./instalaciones.js";
 
 // Plan 012, F3 (spec 010, AC-08): una búsqueda espera a un enlace que no responde solo hasta su tope y devuelve lo
 // local; las lecturas que nombran el origen esperan el plazo completo.
@@ -14,7 +15,9 @@ afterEach(async () => {
 });
 
 async function mundo() {
-  const rele = await releLocal();
+  // Un margen mayor que el plazo: un relé que no avisa la ausencia de la dueña (lo prueba sesion-reutilizada), para
+  // medir aquí solo el tope de la búsqueda.
+  const rele = await crearRele({ clave: CLAVE_RELE, graciaDuenaMs: 600_000 });
   const duena = await instalacion();
   const lectora = await instalacion({ esperaMs: PLAZO, esperaBusquedaMs: TOPE });
   abiertos.push(rele, duena, lectora);

@@ -81,6 +81,8 @@ export interface Transporte {
   alRecibir(fn: (datos: Buffer) => void): void;
   alCerrar(fn: () => void): void;
   cerrar(): void;
+  /** Código y motivo con que se cerró, si ya se cerró y el transporte los conoce (un WebSocket sí). */
+  cierre?(): { codigo: number; motivo: string } | null;
 }
 
 /** Clave estática X25519 de una instalación. `publica` son los 32 bytes crudos en base64url. */
